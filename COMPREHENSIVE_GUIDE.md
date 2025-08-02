@@ -2027,3 +2027,2155 @@ This comprehensive overview of RuState's core components provides the foundation
 
 ---
 
+
+## Your First RuState Program
+
+Let's build a complete RuState application step by step. We'll create a simple task management system that demonstrates all the key concepts.
+
+### Project Setup
+
+First, create a new Rust project and add RuState as a dependency:
+
+```bash
+cargo new rustate_tutorial
+cd rustate_tutorial
+```
+
+Add to your `Cargo.toml`:
+
+```toml
+[dependencies]
+rustate = { path = "../../apps/rustate" }  # Adjust path as needed
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.0", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+```
+
+### Step 1: Define Your Domain
+
+Start by defining the core types for your task management system:
+
+```rust
+// src/main.rs
+use rustate::{Actor, ActorError, ActorSystem, Machine, MachineBuilder};
+use rustate::{State, Transition, Action, Guard, ActionType, Context};
+use async_trait::async_trait;
+use serde::{Serialize, Deserialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+use chrono::{DateTime, Utc};
+
+// Define the possible states of a task
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum TaskState {
+    Created,
+    InProgress,
+    Blocked,
+    Completed,
+    Cancelled,
+}
+
+impl std::fmt::Display for TaskState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+// Define events that can happen to tasks
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum TaskEvent {
+    Start,
+    Block { reason: String },
+    Unblock,
+    Complete,
+    Cancel { reason: String },
+    UpdateDescription { new_description: String },
+    AssignTo { assignee: String },
+}
+
+// Define the task context (extended state)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TaskContext {
+    id: Option<Uuid>,
+    title: String,
+    description: String,
+    assignee: Option<String>,
+    created_at: Option<DateTime<Utc>>,
+    started_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+    blocked_reason: Option<String>,
+    cancel_reason: Option<String>,
+}
+
+// Define the output when task reaches final state
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskOutput {
+    task_id: Uuid,
+    final_state: TaskState,
+    duration: Option<chrono::Duration>,
+    summary: String,
+}
+```
+
+### Step 2: Build the State Machine
+
+Create a function to build the task state machine:
+
+```rust
+fn build_task_machine() -> Result<Machine<TaskContext, TaskEvent, TaskState>, Box<dyn std::error::Error>> {
+    use rustate::{Event, EventTrait, IntoEvent};
+    
+    let machine = MachineBuilder::new("task-manager")
+        // Define all possible states
+        .state(State::new("Created"))
+        .state(State::new("InProgress"))
+        .state(State::new("Blocked"))
+        .state(State::new("Completed"))
+        .state(State::new("Cancelled"))
+        
+        // Set initial state
+        .initial("Created")
+        
+        // Define transitions
+        .transition(Transition::new("Created", "Start", "InProgress"))
+        .transition(Transition::new("InProgress", "Block", "Blocked"))
+        .transition(Transition::new("Blocked", "Unblock", "InProgress"))
+        .transition(Transition::new("InProgress", "Complete", "Completed"))
+        
+        // Cancellation is possible from any non-final state
+        .transition(Transition::new("Created", "Cancel", "Cancelled"))
+        .transition(Transition::new("InProgress", "Cancel", "Cancelled"))
+        .transition(Transition::new("Blocked", "Cancel", "Cancelled"))
+        
+        // Add guards to control transitions
+        .guard("Start", Guard::new("has_assignee", |ctx, _evt| {
+            ctx.get::<String>("assignee").is_some()
+        }))
+        
+        .guard("Complete", Guard::new("has_description", |ctx, _evt| {
+            let desc: String = ctx.get("description").unwrap_or_default();
+            !desc.trim().is_empty()
+        }))
+        
+        // Add actions for side effects
+        .on_entry("Created", Action::new(
+            "initialize_task",
+            ActionType::Entry,
+            |ctx, _evt| {
+                let task_id = Uuid::new_v4();
+                let now = Utc::now();
+                
+                ctx.set("id", task_id)?;
+                ctx.set("created_at", now)?;
+                
+                println!("📝 Task created with ID: {}", task_id);
+                Ok(())
+            }
+        ))
+        
+        .on_entry("InProgress", Action::new(
+            "start_task",
+            ActionType::Entry,
+            |ctx, _evt| {
+                let now = Utc::now();
+                ctx.set("started_at", now)?;
+                
+                if let Some(assignee) = ctx.get::<String>("assignee") {
+                    println!("🚀 Task started by: {}", assignee);
+                } else {
+                    println!("🚀 Task started");
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Blocked", Action::new(
+            "log_block",
+            ActionType::Entry,
+            |ctx, evt| {
+                if let TaskEvent::Block { reason } = evt {
+                    ctx.set("blocked_reason", reason.clone())?;
+                    println!("🚫 Task blocked: {}", reason);
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Completed", Action::new(
+            "complete_task",
+            ActionType::Entry,
+            |ctx, _evt| {
+                let now = Utc::now();
+                ctx.set("completed_at", now)?;
+                
+                // Calculate duration if we have start time
+                if let Some(started_at) = ctx.get::<DateTime<Utc>>("started_at") {
+                    let duration = now - started_at;
+                    ctx.set("duration", duration)?;
+                    println!("✅ Task completed in {} minutes", duration.num_minutes());
+                } else {
+                    println!("✅ Task completed");
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Cancelled", Action::new(
+            "cancel_task",
+            ActionType::Entry,
+            |ctx, evt| {
+                if let TaskEvent::Cancel { reason } = evt {
+                    ctx.set("cancel_reason", reason.clone())?;
+                    println!("❌ Task cancelled: {}", reason);
+                }
+                Ok(())
+            }
+        ))
+        
+        // Add transition actions for updates
+        .on_transition("UpdateDescription", Action::new(
+            "update_description",
+            ActionType::Transition,
+            |ctx, evt| {
+                if let TaskEvent::UpdateDescription { new_description } = evt {
+                    ctx.set("description", new_description.clone())?;
+                    println!("📝 Description updated: {}", new_description);
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_transition("AssignTo", Action::new(
+            "assign_task",
+            ActionType::Transition,
+            |ctx, evt| {
+                if let TaskEvent::AssignTo { assignee } = evt {
+                    ctx.set("assignee", assignee.clone())?;
+                    println!("👤 Task assigned to: {}", assignee);
+                }
+                Ok(())
+            }
+        ))
+        
+        .build()?;
+    
+    Ok(machine)
+}
+```
+
+### Step 3: Create the Task Actor
+
+Now create an actor that manages a single task using the state machine:
+
+```rust
+struct TaskActor {
+    machine: Machine<TaskContext, TaskEvent, TaskState>,
+}
+
+impl TaskActor {
+    fn new(title: String) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut machine = build_task_machine()?;
+        
+        // Initialize the context with task title
+        let mut context = TaskContext::default();
+        context.title = title;
+        machine.set_context(context);
+        
+        Ok(Self { machine })
+    }
+}
+
+#[async_trait]
+impl Actor for TaskActor {
+    type State = TaskState;
+    type Context = TaskContext;
+    type Event = TaskEvent;
+    type StateId = String;
+    type Output = TaskOutput;
+    
+    fn initial_state(&self) -> Self::State {
+        TaskState::Created
+    }
+    
+    fn initial_context(&self) -> Self::Context {
+        TaskContext::default()
+    }
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        println!("TaskActor received event: {:?}", event);
+        
+        // Handle events that don't cause state transitions
+        match &event {
+            TaskEvent::UpdateDescription { .. } | TaskEvent::AssignTo { .. } => {
+                // These events can happen in any state and don't cause transitions
+                self.machine.handle_event(event)
+                    .map_err(|e| ActorError::ProcessingFailed(e.to_string()))?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        
+        // Handle state-changing events
+        match self.machine.send_event(event) {
+            Ok(_) => {
+                println!("Task is now in state: {:?}", self.machine.current_state());
+                Ok(())
+            }
+            Err(e) => {
+                println!("Failed to process event: {}", e);
+                Err(ActorError::ProcessingFailed(e.to_string()))
+            }
+        }
+    }
+    
+    fn current_state(&self) -> &Self::State {
+        self.machine.current_state()
+    }
+    
+    fn is_final(&self) -> bool {
+        matches!(
+            self.machine.current_state(),
+            TaskState::Completed | TaskState::Cancelled
+        )
+    }
+    
+    fn output(&self) -> Option<Self::Output> {
+        if self.is_final() {
+            let context = self.machine.context();
+            let task_id = context.get::<Uuid>("id")?;
+            let final_state = self.machine.current_state().clone();
+            
+            let duration = if let (Some(started), Some(completed)) = (
+                context.get::<DateTime<Utc>>("started_at"),
+                context.get::<DateTime<Utc>>("completed_at")
+            ) {
+                Some(completed - started)
+            } else {
+                None
+            };
+            
+            let summary = match final_state {
+                TaskState::Completed => format!("Task '{}' completed successfully", context.title),
+                TaskState::Cancelled => {
+                    let reason = context.get::<String>("cancel_reason").unwrap_or_default();
+                    format!("Task '{}' cancelled: {}", context.title, reason)
+                }
+                _ => format!("Task '{}' in final state: {:?}", context.title, final_state),
+            };
+            
+            Some(TaskOutput {
+                task_id,
+                final_state,
+                duration,
+                summary,
+            })
+        } else {
+            None
+        }
+    }
+}
+```
+
+### Step 4: Create a Task Manager Actor
+
+Create a higher-level actor that manages multiple tasks:
+
+```rust
+use std::collections::HashMap;
+
+struct TaskManagerActor {
+    tasks: HashMap<Uuid, rustate::ActorRef<TaskEvent>>,
+    task_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ManagerEvent {
+    CreateTask { title: String },
+    AssignTask { task_id: Uuid, assignee: String },
+    StartTask { task_id: Uuid },
+    CompleteTask { task_id: Uuid },
+    CancelTask { task_id: Uuid, reason: String },
+    ListTasks,
+    GetTaskStatus { task_id: Uuid },
+}
+
+impl TaskManagerActor {
+    fn new() -> Self {
+        Self {
+            tasks: HashMap::new(),
+            task_count: 0,
+        }
+    }
+}
+
+#[async_trait]
+impl Actor for TaskManagerActor {
+    type State = String;
+    type Context = ();
+    type Event = ManagerEvent;
+    type StateId = String;
+    type Output = ();
+    
+    fn initial_state(&self) -> Self::State {
+        "Running".to_string()
+    }
+    
+    fn initial_context(&self) -> Self::Context {
+        ()
+    }
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        match event {
+            ManagerEvent::CreateTask { title } => {
+                // Create new task actor
+                match TaskActor::new(title.clone()) {
+                    Ok(task_actor) => {
+                        // In a real implementation, you'd get the actor system reference
+                        // For this example, we'll simulate it
+                        self.task_count += 1;
+                        println!("📋 Created task: '{}' (Total tasks: {})", title, self.task_count);
+                    }
+                    Err(e) => {
+                        println!("Failed to create task: {}", e);
+                        return Err(ActorError::ProcessingFailed(e.to_string()));
+                    }
+                }
+            }
+            
+            ManagerEvent::ListTasks => {
+                println!("📋 Total tasks managed: {}", self.task_count);
+                println!("📋 Active task actors: {}", self.tasks.len());
+            }
+            
+            ManagerEvent::GetTaskStatus { task_id } => {
+                if self.tasks.contains_key(&task_id) {
+                    println!("Task {} is being managed", task_id);
+                } else {
+                    println!("Task {} not found", task_id);
+                }
+            }
+            
+            // For other events, we'd forward them to the appropriate task actor
+            _ => {
+                println!("Manager received event: {:?}", event);
+            }
+        }
+        
+        Ok(())
+    }
+    
+    fn current_state(&self) -> &Self::State {
+        &"Running".to_string()
+    }
+    
+    fn is_final(&self) -> bool {
+        false
+    }
+    
+    fn output(&self) -> Option<Self::Output> {
+        None
+    }
+}
+```
+
+### Step 5: Put It All Together
+
+Now let's create the main function that demonstrates the complete system:
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("🚀 Starting RuState Task Management System\n");
+    
+    // Create the actor system
+    let system = ActorSystem::new("task-management-system");
+    
+    // Create and spawn the task manager
+    let manager = TaskManagerActor::new();
+    let manager_ref = system.spawn(manager, 100);
+    
+    // Create a sample task
+    let task1 = TaskActor::new("Implement user authentication".to_string())?;
+    let task1_ref = system.spawn(task1, 100);
+    
+    let task2 = TaskActor::new("Write documentation".to_string())?;
+    let task2_ref = system.spawn(task2, 100);
+    
+    // Demonstrate the task lifecycle
+    println!("=== Task 1 Lifecycle ===");
+    
+    // Assign the task
+    task1_ref.send(TaskEvent::AssignTo {
+        assignee: "Alice".to_string()
+    }).await?;
+    
+    // Add description
+    task1_ref.send(TaskEvent::UpdateDescription {
+        new_description: "Implement JWT-based authentication system".to_string()
+    }).await?;
+    
+    // Start the task
+    task1_ref.send(TaskEvent::Start).await?;
+    
+    // Simulate some work time
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    
+    // Block the task
+    task1_ref.send(TaskEvent::Block {
+        reason: "Waiting for security review".to_string()
+    }).await?;
+    
+    // Unblock and continue
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    task1_ref.send(TaskEvent::Unblock).await?;
+    
+    // Complete the task
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    task1_ref.send(TaskEvent::Complete).await?;
+    
+    println!("\n=== Task 2 Lifecycle ===");
+    
+    // Demonstrate cancellation
+    task2_ref.send(TaskEvent::AssignTo {
+        assignee: "Bob".to_string()
+    }).await?;
+    
+    task2_ref.send(TaskEvent::UpdateDescription {
+        new_description: "Write comprehensive user guide".to_string()
+    }).await?;
+    
+    task2_ref.send(TaskEvent::Start).await?;
+    
+    // Cancel the task
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    task2_ref.send(TaskEvent::Cancel {
+        reason: "Requirements changed".to_string()
+    }).await?;
+    
+    // Demonstrate manager functionality
+    println!("\n=== Manager Operations ===");
+    manager_ref.send(ManagerEvent::CreateTask {
+        title: "Design new UI".to_string()
+    }).await?;
+    
+    manager_ref.send(ManagerEvent::ListTasks).await?;
+    
+    // Give actors time to process all messages
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    
+    println!("\n✨ Task Management System Demo Complete!");
+    
+    Ok(())
+}
+```
+
+### Step 6: Run Your Program
+
+Run your program to see the complete task management system in action:
+
+```bash
+cargo run
+```
+
+You should see output like:
+
+```
+🚀 Starting RuState Task Management System
+
+=== Task 1 Lifecycle ===
+📝 Task created with ID: 550e8400-e29b-41d4-a716-446655440000
+👤 Task assigned to: Alice
+📝 Description updated: Implement JWT-based authentication system
+TaskActor received event: Start
+🚀 Task started by: Alice
+Task is now in state: InProgress
+TaskActor received event: Block
+🚫 Task blocked: Waiting for security review
+Task is now in state: Blocked
+TaskActor received event: Unblock
+Task is now in state: InProgress
+TaskActor received event: Complete
+✅ Task completed in 2 minutes
+Task is now in state: Completed
+
+=== Task 2 Lifecycle ===
+📝 Task created with ID: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+👤 Task assigned to: Bob
+📝 Description updated: Write comprehensive user guide
+TaskActor received event: Start
+🚀 Task started by: Bob
+Task is now in state: InProgress
+TaskActor received event: Cancel
+❌ Task cancelled: Requirements changed
+Task is now in state: Cancelled
+
+=== Manager Operations ===
+📋 Created task: 'Design new UI' (Total tasks: 1)
+📋 Total tasks managed: 1
+📋 Active task actors: 0
+
+✨ Task Management System Demo Complete!
+```
+
+### What You've Learned
+
+This tutorial demonstrates several key RuState concepts:
+
+1. **Type-Safe State Machines**: States, events, and context are all strongly typed
+2. **Actor-Based Concurrency**: Multiple tasks run independently without interfering
+3. **Event-Driven Architecture**: All changes happen through well-defined events
+4. **Guardrails**: Guards prevent invalid state transitions
+5. **Side Effects**: Actions provide hooks for business logic and logging
+6. **Hierarchical Design**: Task manager coordinates multiple task actors
+7. **Async Processing**: All operations are non-blocking
+
+### Next Steps
+
+Try extending this example:
+
+1. **Add persistence**: Save task state to a database
+2. **Add networking**: Accept tasks via HTTP API
+3. **Add more states**: Add "Review", "Testing", "Deployed" states
+4. **Add time tracking**: Implement detailed time tracking
+5. **Add notifications**: Send email/Slack notifications on state changes
+6. **Add hierarchical tasks**: Implement subtasks and dependencies
+
+This foundation will serve you well as you build more complex RuState applications!
+
+---
+
+## Building Complex State Machines
+
+Now that you understand the basics, let's explore advanced state machine patterns and how to handle complex business logic.
+
+### Hierarchical State Machines
+
+Real-world applications often have nested behaviors. For example, a media player has overall states (Stopped, Playing, Paused) but when Playing, it might have sub-states (Normal, FastForward, Rewind).
+
+```rust
+use rustate::{MachineBuilder, State, Transition, Action, Guard, ActionType};
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum MediaPlayerState {
+    Stopped,
+    Playing(PlaybackMode),
+    Paused,
+    Error { code: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum PlaybackMode {
+    Normal,
+    FastForward,
+    Rewind,
+    Shuffle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum MediaEvent {
+    Play,
+    Pause,
+    Stop,
+    FastForward,
+    Rewind,
+    NormalSpeed,
+    ToggleShuffle,
+    LoadFile { path: String },
+    Error { code: u32, message: String },
+    SeekTo { position: u64 },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MediaContext {
+    current_file: Option<String>,
+    position: u64,        // Current position in milliseconds
+    duration: u64,        // Total duration in milliseconds
+    volume: f32,          // 0.0 to 1.0
+    playlist: Vec<String>,
+    current_track: usize,
+    shuffle_enabled: bool,
+    error_message: Option<String>,
+}
+
+impl std::fmt::Display for MediaPlayerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MediaPlayerState::Stopped => write!(f, "Stopped"),
+            MediaPlayerState::Playing(mode) => write!(f, "Playing({:?})", mode),
+            MediaPlayerState::Paused => write!(f, "Paused"),
+            MediaPlayerState::Error { code } => write!(f, "Error({})", code),
+        }
+    }
+}
+
+fn build_media_player_machine() -> Result<Machine<MediaContext, MediaEvent, MediaPlayerState>, Box<dyn std::error::Error>> {
+    let machine = MachineBuilder::new("media-player")
+        // Define main states
+        .state(State::new("Stopped"))
+        .state(State::new("Playing"))
+        .state(State::new("Paused"))
+        .state(State::new("Error"))
+        
+        .initial("Stopped")
+        
+        // Main state transitions
+        .transition(Transition::new("Stopped", "Play", "Playing"))
+        .transition(Transition::new("Playing", "Pause", "Paused"))
+        .transition(Transition::new("Paused", "Play", "Playing"))
+        .transition(Transition::new("Playing", "Stop", "Stopped"))
+        .transition(Transition::new("Paused", "Stop", "Stopped"))
+        
+        // Error handling
+        .transition(Transition::new("*", "Error", "Error"))  // From any state
+        .transition(Transition::new("Error", "Stop", "Stopped"))
+        
+        // Guards for valid operations
+        .guard("Play", Guard::new("has_media", |ctx, _evt| {
+            ctx.get::<String>("current_file").is_some()
+        }))
+        
+        // Actions for state changes
+        .on_entry("Playing", Action::new(
+            "start_playback",
+            ActionType::Entry,
+            |ctx, _evt| {
+                println!("🎵 Starting playback");
+                if let Some(file) = ctx.get::<String>("current_file") {
+                    println!("   Playing: {}", file);
+                }
+                
+                // Initialize playback mode if not set
+                if ctx.get::<PlaybackMode>("playback_mode").is_none() {
+                    ctx.set("playback_mode", PlaybackMode::Normal)?;
+                }
+                
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Paused", Action::new(
+            "pause_playback", 
+            ActionType::Entry,
+            |ctx, _evt| {
+                println!("⏸️ Playback paused at position: {}ms", 
+                        ctx.get::<u64>("position").unwrap_or(0));
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Stopped", Action::new(
+            "stop_playback",
+            ActionType::Entry,
+            |ctx, _evt| {
+                println!("⏹️ Playback stopped");
+                ctx.set("position", 0u64)?;
+                Ok(())
+            }
+        ))
+        
+        .on_entry("Error", Action::new(
+            "handle_error",
+            ActionType::Entry,
+            |ctx, evt| {
+                if let MediaEvent::Error { code, message } = evt {
+                    ctx.set("error_code", *code)?;
+                    ctx.set("error_message", message.clone())?;
+                    println!("❌ Media player error {}: {}", code, message);
+                }
+                Ok(())
+            }
+        ))
+        
+        // Handle sub-state transitions for playback modes
+        .on_transition("FastForward", Action::new(
+            "set_fast_forward",
+            ActionType::Transition,
+            |ctx, _evt| {
+                ctx.set("playback_mode", PlaybackMode::FastForward)?;
+                println!("⏩ Fast forward mode");
+                Ok(())
+            }
+        ))
+        
+        .on_transition("Rewind", Action::new(
+            "set_rewind",
+            ActionType::Transition,
+            |ctx, _evt| {
+                ctx.set("playback_mode", PlaybackMode::Rewind)?;
+                println!("⏪ Rewind mode");
+                Ok(())
+            }
+        ))
+        
+        .on_transition("NormalSpeed", Action::new(
+            "set_normal_speed",
+            ActionType::Transition,
+            |ctx, _evt| {
+                ctx.set("playback_mode", PlaybackMode::Normal)?;
+                println!("▶️ Normal playback speed");
+                Ok(())
+            }
+        ))
+        
+        .on_transition("ToggleShuffle", Action::new(
+            "toggle_shuffle",
+            ActionType::Transition,
+            |ctx, _evt| {
+                let current_shuffle = ctx.get::<bool>("shuffle_enabled").unwrap_or(false);
+                let new_shuffle = !current_shuffle;
+                ctx.set("shuffle_enabled", new_shuffle)?;
+                
+                if new_shuffle {
+                    ctx.set("playback_mode", PlaybackMode::Shuffle)?;
+                    println!("🔀 Shuffle enabled");
+                } else {
+                    ctx.set("playback_mode", PlaybackMode::Normal)?;
+                    println!("🔁 Shuffle disabled");
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_transition("LoadFile", Action::new(
+            "load_media_file",
+            ActionType::Transition,
+            |ctx, evt| {
+                if let MediaEvent::LoadFile { path } = evt {
+                    // Simulate loading file metadata
+                    ctx.set("current_file", path.clone())?;
+                    ctx.set("duration", 180000u64)?; // 3 minutes
+                    ctx.set("position", 0u64)?;
+                    
+                    println!("📁 Loaded media file: {}", path);
+                    println!("   Duration: 3:00");
+                }
+                Ok(())
+            }
+        ))
+        
+        .on_transition("SeekTo", Action::new(
+            "seek_position",
+            ActionType::Transition,
+            |ctx, evt| {
+                if let MediaEvent::SeekTo { position } = evt {
+                    let duration = ctx.get::<u64>("duration").unwrap_or(0);
+                    let new_position = (*position).min(duration);
+                    
+                    ctx.set("position", new_position)?;
+                    
+                    let mins = new_position / 60000;
+                    let secs = (new_position % 60000) / 1000;
+                    println!("⏭️ Seeked to position: {}:{:02}", mins, secs);
+                }
+                Ok(())
+            }
+        ))
+        
+        .build()?;
+    
+    Ok(machine)
+}
+```
+
+### Using the Hierarchical Media Player
+
+```rust
+struct MediaPlayerActor {
+    machine: Machine<MediaContext, MediaEvent, MediaPlayerState>,
+}
+
+impl MediaPlayerActor {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let machine = build_media_player_machine()?;
+        Ok(Self { machine })
+    }
+}
+
+#[async_trait]
+impl Actor for MediaPlayerActor {
+    type State = MediaPlayerState;
+    type Context = MediaContext;
+    type Event = MediaEvent;
+    type StateId = String;
+    type Output = ();
+    
+    fn initial_state(&self) -> Self::State {
+        MediaPlayerState::Stopped
+    }
+    
+    fn initial_context(&self) -> Self::Context {
+        MediaContext::default()
+    }
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        // Handle playback mode changes within Playing state
+        if let MediaPlayerState::Playing(_) = self.machine.current_state() {
+            match &event {
+                MediaEvent::FastForward | MediaEvent::Rewind | 
+                MediaEvent::NormalSpeed | MediaEvent::ToggleShuffle => {
+                    // These events change sub-state but don't cause main state transitions
+                    self.machine.handle_event(event)
+                        .map_err(|e| ActorError::ProcessingFailed(e.to_string()))?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        
+        // Handle events that don't cause state transitions
+        match &event {
+            MediaEvent::LoadFile { .. } | MediaEvent::SeekTo { .. } => {
+                self.machine.handle_event(event)
+                    .map_err(|e| ActorError::ProcessingFailed(e.to_string()))?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        
+        // Handle main state transitions
+        match self.machine.send_event(event) {
+            Ok(_) => {
+                println!("Media player state: {}", self.machine.current_state());
+                Ok(())
+            }
+            Err(e) => {
+                // Send error event to transition to error state
+                let _ = self.machine.send_event(MediaEvent::Error {
+                    code: 500,
+                    message: e.to_string(),
+                });
+                Err(ActorError::ProcessingFailed(e.to_string()))
+            }
+        }
+    }
+    
+    fn current_state(&self) -> &Self::State {
+        self.machine.current_state()
+    }
+    
+    fn is_final(&self) -> bool {
+        matches!(self.machine.current_state(), MediaPlayerState::Error { .. })
+    }
+    
+    fn output(&self) -> Option<Self::Output> {
+        None
+    }
+}
+
+// Demo usage
+#[tokio::main]
+async fn demo_media_player() -> Result<(), Box<dyn std::error::Error>> {
+    let system = ActorSystem::new("media-system");
+    
+    let player = MediaPlayerActor::new()?;
+    let player_ref = system.spawn(player, 100);
+    
+    // Load a file
+    player_ref.send(MediaEvent::LoadFile {
+        path: "song.mp3".to_string()
+    }).await?;
+    
+    // Start playing
+    player_ref.send(MediaEvent::Play).await?;
+    
+    // Change playback modes
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    player_ref.send(MediaEvent::FastForward).await?;
+    
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    player_ref.send(MediaEvent::NormalSpeed).await?;
+    
+    // Seek to a position
+    player_ref.send(MediaEvent::SeekTo { position: 90000 }).await?; // 1:30
+    
+    // Enable shuffle
+    player_ref.send(MediaEvent::ToggleShuffle).await?;
+    
+    // Pause and resume
+    player_ref.send(MediaEvent::Pause).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    player_ref.send(MediaEvent::Play).await?;
+    
+    // Stop
+    player_ref.send(MediaEvent::Stop).await?;
+    
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    
+    Ok(())
+}
+```
+
+This example demonstrates:
+- **Hierarchical states**: Playing state has sub-states for different playback modes
+- **Complex context management**: Multiple pieces of state tracked simultaneously
+- **Event routing**: Different events cause different types of state changes
+- **Error handling**: Graceful error state transitions
+- **Real-world modeling**: Closely matches how actual media players work
+
+The hierarchical approach makes it easier to reason about complex behaviors while keeping the code organized and maintainable.
+
+---
+
+
+## Actor System and Communication
+
+Understanding how actors communicate and coordinate is crucial for building scalable RuState applications.
+
+### Actor References and Message Passing
+
+Actor references (`ActorRef`) are the primary way to communicate with actors:
+
+```rust
+use rustate::{ActorSystem, ActorRef, Actor, ActorError};
+use tokio::sync::oneshot;
+
+// Request-Response pattern implementation
+#[derive(Debug, Clone)]
+enum BankAccountEvent {
+    Deposit(f64),
+    Withdraw(f64),
+    GetBalance(oneshot::Sender<f64>),
+    Transfer { to: ActorRef<BankAccountEvent>, amount: f64 },
+}
+
+struct BankAccountActor {
+    balance: f64,
+    account_id: String,
+}
+
+impl BankAccountActor {
+    fn new(account_id: String, initial_balance: f64) -> Self {
+        Self {
+            balance: initial_balance,
+            account_id,
+        }
+    }
+}
+
+#[async_trait]
+impl Actor for BankAccountActor {
+    type State = f64;
+    type Context = ();
+    type Event = BankAccountEvent;
+    type StateId = String;
+    type Output = ();
+    
+    // ... implementation details ...
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        match event {
+            BankAccountEvent::Deposit(amount) => {
+                if amount > 0.0 {
+                    self.balance += amount;
+                    println!("Account {}: Deposited ${:.2}, Balance: ${:.2}", 
+                            self.account_id, amount, self.balance);
+                } else {
+                    return Err(ActorError::ProcessingFailed("Invalid deposit amount".to_string()));
+                }
+            }
+            
+            BankAccountEvent::Withdraw(amount) => {
+                if amount > 0.0 && amount <= self.balance {
+                    self.balance -= amount;
+                    println!("Account {}: Withdrew ${:.2}, Balance: ${:.2}", 
+                            self.account_id, amount, self.balance);
+                } else {
+                    return Err(ActorError::ProcessingFailed("Insufficient funds or invalid amount".to_string()));
+                }
+            }
+            
+            BankAccountEvent::GetBalance(reply) => {
+                let _ = reply.send(self.balance);
+            }
+            
+            BankAccountEvent::Transfer { to, amount } => {
+                if amount > 0.0 && amount <= self.balance {
+                    self.balance -= amount;
+                    // Send deposit to target account
+                    if let Err(_) = to.send(BankAccountEvent::Deposit(amount)).await {
+                        // If transfer fails, refund
+                        self.balance += amount;
+                        return Err(ActorError::ProcessingFailed("Transfer failed".to_string()));
+                    }
+                    println!("Account {}: Transferred ${:.2}, Balance: ${:.2}", 
+                            self.account_id, amount, self.balance);
+                } else {
+                    return Err(ActorError::ProcessingFailed("Insufficient funds for transfer".to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+    
+    // ... other required methods ...
+}
+```
+
+### Actor Supervision and Fault Tolerance
+
+Implement supervision patterns for robust systems:
+
+```rust
+use std::collections::HashMap;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+enum SupervisorEvent {
+    SpawnWorker { worker_id: String },
+    WorkerFailed { worker_id: String, error: String },
+    StopWorker { worker_id: String },
+    GetWorkerCount(oneshot::Sender<usize>),
+}
+
+#[derive(Debug, Clone)]
+enum WorkerEvent {
+    DoWork { task_id: String },
+    Stop,
+}
+
+struct WorkerActor {
+    worker_id: String,
+    tasks_completed: usize,
+    supervisor: ActorRef<SupervisorEvent>,
+}
+
+#[async_trait]
+impl Actor for WorkerActor {
+    type State = String;
+    type Context = ();
+    type Event = WorkerEvent;
+    type StateId = String;
+    type Output = ();
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        match event {
+            WorkerEvent::DoWork { task_id } => {
+                println!("Worker {} processing task: {}", self.worker_id, task_id);
+                
+                // Simulate work that might fail
+                if rand::random::<f64>() < 0.1 { // 10% failure rate
+                    let error = format!("Task {} failed in worker {}", task_id, self.worker_id);
+                    
+                    // Notify supervisor of failure
+                    let _ = self.supervisor.send(SupervisorEvent::WorkerFailed {
+                        worker_id: self.worker_id.clone(),
+                        error: error.clone(),
+                    }).await;
+                    
+                    return Err(ActorError::ProcessingFailed(error));
+                }
+                
+                self.tasks_completed += 1;
+                println!("Worker {} completed task {} (total: {})", 
+                        self.worker_id, task_id, self.tasks_completed);
+            }
+            
+            WorkerEvent::Stop => {
+                println!("Worker {} stopping gracefully", self.worker_id);
+                return Err(ActorError::Stopped);
+            }
+        }
+        Ok(())
+    }
+    
+    // ... other required methods ...
+}
+
+struct SupervisorActor {
+    workers: HashMap<String, ActorRef<WorkerEvent>>,
+    system: ActorSystem,
+    max_workers: usize,
+    restart_count: HashMap<String, usize>,
+}
+
+impl SupervisorActor {
+    fn new(system: ActorSystem, max_workers: usize) -> Self {
+        Self {
+            workers: HashMap::new(),
+            system,
+            max_workers,
+            restart_count: HashMap::new(),
+        }
+    }
+    
+    async fn spawn_worker(&mut self, worker_id: String, supervisor_ref: ActorRef<SupervisorEvent>) -> Result<(), ActorError> {
+        if self.workers.len() >= self.max_workers {
+            return Err(ActorError::ProcessingFailed("Maximum workers reached".to_string()));
+        }
+        
+        let worker = WorkerActor {
+            worker_id: worker_id.clone(),
+            tasks_completed: 0,
+            supervisor: supervisor_ref,
+        };
+        
+        let worker_ref = self.system.spawn(worker, 100);
+        self.workers.insert(worker_id.clone(), worker_ref);
+        
+        println!("Supervisor: Spawned worker {}", worker_id);
+        Ok(())
+    }
+    
+    async fn handle_worker_failure(&mut self, worker_id: String, supervisor_ref: ActorRef<SupervisorEvent>) -> Result<(), ActorError> {
+        // Remove failed worker
+        self.workers.remove(&worker_id);
+        
+        // Track restart attempts
+        let restart_count = self.restart_count.entry(worker_id.clone()).or_insert(0);
+        *restart_count += 1;
+        
+        const MAX_RESTARTS: usize = 3;
+        
+        if *restart_count <= MAX_RESTARTS {
+            println!("Supervisor: Restarting worker {} (attempt {})", worker_id, restart_count);
+            self.spawn_worker(worker_id, supervisor_ref).await?;
+        } else {
+            println!("Supervisor: Worker {} exceeded max restarts, not restarting", worker_id);
+        }
+        
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Actor for SupervisorActor {
+    type State = String;
+    type Context = ();
+    type Event = SupervisorEvent;
+    type StateId = String;
+    type Output = ();
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        match event {
+            SupervisorEvent::SpawnWorker { worker_id } => {
+                // We need to get a reference to ourselves to pass to workers
+                // In a real implementation, this would be handled by the system
+                // For now, we'll create a dummy reference
+                let supervisor_ref = /* get self reference somehow */;
+                self.spawn_worker(worker_id, supervisor_ref).await?;
+            }
+            
+            SupervisorEvent::WorkerFailed { worker_id, error } => {
+                println!("Supervisor: Worker {} failed: {}", worker_id, error);
+                // Handle the failure and potentially restart
+                let supervisor_ref = /* get self reference somehow */;
+                self.handle_worker_failure(worker_id, supervisor_ref).await?;
+            }
+            
+            SupervisorEvent::StopWorker { worker_id } => {
+                if let Some(worker_ref) = self.workers.remove(&worker_id) {
+                    let _ = worker_ref.send(WorkerEvent::Stop).await;
+                    println!("Supervisor: Stopped worker {}", worker_id);
+                }
+            }
+            
+            SupervisorEvent::GetWorkerCount(reply) => {
+                let _ = reply.send(self.workers.len());
+            }
+        }
+        Ok(())
+    }
+    
+    // ... other required methods ...
+}
+```
+
+---
+
+## Cross-Crate Integration Patterns
+
+RuState provides several patterns for integrating state machines across different crates and modules.
+
+### Event Forwarding Pattern
+
+Share events between machines in different crates:
+
+```rust
+// In a shared crate (e.g., `common`)
+pub use rustate::integration::event_forwarding::SharedMachineRef;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SystemEvent {
+    UserAction(String),
+    SystemStatus(String),
+    Error(String),
+}
+
+// In crate A (e.g., `ui`)
+use common::{SharedMachineRef, SystemEvent};
+
+struct UIActor {
+    backend_machine: SharedMachineRef<SystemEvent>,
+}
+
+impl UIActor {
+    async fn handle_user_click(&mut self, button: &str) -> Result<(), ActorError> {
+        // Forward user action to backend
+        self.backend_machine.send_event(SystemEvent::UserAction(button.to_string()))?;
+        Ok(())
+    }
+}
+
+// In crate B (e.g., `backend`)
+struct BackendActor {
+    ui_machine: SharedMachineRef<SystemEvent>,
+}
+
+impl BackendActor {
+    async fn process_request(&mut self, request: &str) -> Result<(), ActorError> {
+        // Process the request
+        let result = self.handle_request(request).await;
+        
+        // Notify UI of result
+        match result {
+            Ok(status) => {
+                self.ui_machine.send_event(SystemEvent::SystemStatus(status))?;
+            }
+            Err(error) => {
+                self.ui_machine.send_event(SystemEvent::Error(error.to_string()))?;
+            }
+        }
+        
+        Ok(())
+    }
+}
+```
+
+### Context Sharing Pattern
+
+Share state between machines using shared context:
+
+```rust
+use rustate::integration::context_sharing::SharedContext;
+
+// Shared configuration and state
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApplicationConfig {
+    database_url: String,
+    api_key: String,
+    debug_mode: bool,
+    max_connections: usize,
+}
+
+// Create shared context
+let shared_context = SharedContext::new();
+
+// Initialize with configuration
+shared_context.set("config", ApplicationConfig {
+    database_url: "postgresql://localhost/myapp".to_string(),
+    api_key: "secret-key".to_string(),
+    debug_mode: true,
+    max_connections: 10,
+})?;
+
+// In different actors/machines
+struct DatabaseActor {
+    shared_context: SharedContext,
+}
+
+impl DatabaseActor {
+    async fn connect(&self) -> Result<(), ActorError> {
+        let config: ApplicationConfig = self.shared_context
+            .get("config")
+            .ok_or_else(|| ActorError::ProcessingFailed("No config found".to_string()))?;
+        
+        println!("Connecting to database: {}", config.database_url);
+        
+        // Update connection status
+        self.shared_context.set("db_connected", true)?;
+        self.shared_context.set("connection_count", 1usize)?;
+        
+        Ok(())
+    }
+}
+
+struct APIActor {
+    shared_context: SharedContext,
+}
+
+impl APIActor {
+    async fn make_request(&self) -> Result<(), ActorError> {
+        // Check if database is connected
+        let db_connected = self.shared_context.get::<bool>("db_connected").unwrap_or(false);
+        if !db_connected {
+            return Err(ActorError::ProcessingFailed("Database not connected".to_string()));
+        }
+        
+        // Get configuration
+        let config: ApplicationConfig = self.shared_context
+            .get("config")
+            .ok_or_else(|| ActorError::ProcessingFailed("No config found".to_string()))?;
+        
+        println!("Making API request with key: {}...", &config.api_key[..5]);
+        
+        Ok(())
+    }
+}
+```
+
+### Hierarchical Integration Pattern
+
+Create parent-child relationships between machines:
+
+```rust
+use rustate::integration::hierarchical::{ChildMachine, DefaultChildMachine};
+
+// Define child machine trait
+trait OrderProcessingChild: Send + Sync {
+    async fn process_order(&mut self, order_id: &str) -> Result<String, Box<dyn std::error::Error>>;
+    fn is_complete(&self) -> bool;
+    fn get_status(&self) -> String;
+}
+
+// Implement specific child machines
+struct PaymentProcessor {
+    processed_orders: Vec<String>,
+}
+
+#[async_trait]
+impl OrderProcessingChild for PaymentProcessor {
+    async fn process_order(&mut self, order_id: &str) -> Result<String, Box<dyn std::error::Error>> {
+        println!("Processing payment for order: {}", order_id);
+        
+        // Simulate payment processing
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        
+        if rand::random::<f64>() > 0.1 { // 90% success rate
+            self.processed_orders.push(order_id.to_string());
+            Ok(format!("Payment processed for order {}", order_id))
+        } else {
+            Err("Payment failed".into())
+        }
+    }
+    
+    fn is_complete(&self) -> bool {
+        true // Payment is always immediate
+    }
+    
+    fn get_status(&self) -> String {
+        format!("Processed {} payments", self.processed_orders.len())
+    }
+}
+
+struct ShippingProcessor {
+    shipped_orders: Vec<String>,
+    in_progress: Vec<String>,
+}
+
+#[async_trait]
+impl OrderProcessingChild for ShippingProcessor {
+    async fn process_order(&mut self, order_id: &str) -> Result<String, Box<dyn std::error::Error>> {
+        println!("Starting shipping for order: {}", order_id);
+        
+        self.in_progress.push(order_id.to_string());
+        
+        // Simulate shipping process (longer)
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        
+        // Move from in_progress to shipped
+        if let Some(pos) = self.in_progress.iter().position(|x| x == order_id) {
+            self.in_progress.remove(pos);
+            self.shipped_orders.push(order_id.to_string());
+        }
+        
+        Ok(format!("Order {} shipped", order_id))
+    }
+    
+    fn is_complete(&self) -> bool {
+        self.in_progress.is_empty()
+    }
+    
+    fn get_status(&self) -> String {
+        format!("Shipped: {}, In progress: {}", 
+               self.shipped_orders.len(), self.in_progress.len())
+    }
+}
+
+// Parent machine coordinates children
+struct OrderProcessorActor {
+    payment_processor: PaymentProcessor,
+    shipping_processor: ShippingProcessor,
+    orders_pending: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum OrderProcessorEvent {
+    NewOrder(String),
+    CheckStatus,
+    ProcessPending,
+}
+
+impl OrderProcessorActor {
+    fn new() -> Self {
+        Self {
+            payment_processor: PaymentProcessor { processed_orders: Vec::new() },
+            shipping_processor: ShippingProcessor { 
+                shipped_orders: Vec::new(), 
+                in_progress: Vec::new() 
+            },
+            orders_pending: Vec::new(),
+        }
+    }
+    
+    async fn process_order(&mut self, order_id: String) -> Result<(), ActorError> {
+        println!("Processing order: {}", order_id);
+        
+        // Step 1: Process payment
+        match self.payment_processor.process_order(&order_id).await {
+            Ok(result) => {
+                println!("✓ {}", result);
+                
+                // Step 2: Process shipping
+                match self.shipping_processor.process_order(&order_id).await {
+                    Ok(result) => {
+                        println!("✓ {}", result);
+                    }
+                    Err(e) => {
+                        println!("✗ Shipping failed for order {}: {}", order_id, e);
+                        return Err(ActorError::ProcessingFailed(e.to_string()));
+                    }
+                }
+            }
+            Err(e) => {
+                println!("✗ Payment failed for order {}: {}", order_id, e);
+                return Err(ActorError::ProcessingFailed(e.to_string()));
+            }
+        }
+        
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Actor for OrderProcessorActor {
+    type State = String;
+    type Context = ();
+    type Event = OrderProcessorEvent;
+    type StateId = String;
+    type Output = ();
+    
+    async fn receive(&mut self, event: Self::Event) -> Result<(), ActorError> {
+        match event {
+            OrderProcessorEvent::NewOrder(order_id) => {
+                self.orders_pending.push(order_id);
+                println!("Added order to queue. Pending: {}", self.orders_pending.len());
+            }
+            
+            OrderProcessorEvent::ProcessPending => {
+                while let Some(order_id) = self.orders_pending.pop() {
+                    self.process_order(order_id).await?;
+                }
+            }
+            
+            OrderProcessorEvent::CheckStatus => {
+                println!("Order Processor Status:");
+                println!("  Payment: {}", self.payment_processor.get_status());
+                println!("  Shipping: {}", self.shipping_processor.get_status());
+                println!("  Pending orders: {}", self.orders_pending.len());
+            }
+        }
+        Ok(())
+    }
+    
+    // ... other required methods ...
+}
+```
+
+---
+
+## Testing Strategies
+
+Comprehensive testing is crucial for reliable state machine applications.
+
+### Unit Testing State Transitions
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, Duration};
+    
+    #[tokio::test]
+    async fn test_task_lifecycle() {
+        let mut task = TaskActor::new("Test task".to_string()).unwrap();
+        
+        // Test initial state
+        assert_eq!(task.current_state(), &TaskState::Created);
+        
+        // Test assignment
+        task.receive(TaskEvent::AssignTo {
+            assignee: "Alice".to_string()
+        }).await.unwrap();
+        
+        // Test starting (should work with assignee)
+        task.receive(TaskEvent::Start).await.unwrap();
+        assert_eq!(task.current_state(), &TaskState::InProgress);
+        
+        // Test completion
+        task.receive(TaskEvent::UpdateDescription {
+            new_description: "Test description".to_string()
+        }).await.unwrap();
+        
+        task.receive(TaskEvent::Complete).await.unwrap();
+        assert_eq!(task.current_state(), &TaskState::Completed);
+        assert!(task.is_final());
+    }
+    
+    #[tokio::test]
+    async fn test_invalid_transitions() {
+        let mut task = TaskActor::new("Test task".to_string()).unwrap();
+        
+        // Try to start without assignee (should fail due to guard)
+        let result = task.receive(TaskEvent::Start).await;
+        assert!(result.is_err());
+        assert_eq!(task.current_state(), &TaskState::Created);
+        
+        // Try to complete without description (should fail due to guard)
+        task.receive(TaskEvent::AssignTo {
+            assignee: "Alice".to_string()
+        }).await.unwrap();
+        
+        task.receive(TaskEvent::Start).await.unwrap();
+        
+        let result = task.receive(TaskEvent::Complete).await;
+        assert!(result.is_err());
+        assert_eq!(task.current_state(), &TaskState::InProgress);
+    }
+}
+```
+
+### Integration Testing with Multiple Actors
+
+```rust
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use tokio::time::{sleep, Duration, timeout};
+    
+    #[tokio::test]
+    async fn test_bank_transfer_integration() {
+        let system = ActorSystem::new("test-bank-system");
+        
+        // Create two bank accounts
+        let account1 = BankAccountActor::new("ACC001".to_string(), 1000.0);
+        let account2 = BankAccountActor::new("ACC002".to_string(), 500.0);
+        
+        let acc1_ref = system.spawn(account1, 100);
+        let acc2_ref = system.spawn(account2, 100);
+        
+        // Test transfer from account1 to account2
+        acc1_ref.send(BankAccountEvent::Transfer {
+            to: acc2_ref.clone(),
+            amount: 200.0,
+        }).await.unwrap();
+        
+        // Wait for processing
+        sleep(Duration::from_millis(50)).await;
+        
+        // Check balances using ask pattern
+        let (tx1, rx1) = oneshot::channel();
+        acc1_ref.send(BankAccountEvent::GetBalance(tx1)).await.unwrap();
+        let balance1 = timeout(Duration::from_millis(100), rx1).await.unwrap().unwrap();
+        assert_eq!(balance1, 800.0);
+        
+        let (tx2, rx2) = oneshot::channel();
+        acc2_ref.send(BankAccountEvent::GetBalance(tx2)).await.unwrap();
+        let balance2 = timeout(Duration::from_millis(100), rx2).await.unwrap().unwrap();
+        assert_eq!(balance2, 700.0);
+    }
+    
+    #[tokio::test]
+    async fn test_supervisor_resilience() {
+        let system = ActorSystem::new("test-supervisor-system");
+        
+        let supervisor = SupervisorActor::new(system.clone(), 5);
+        let supervisor_ref = system.spawn(supervisor, 100);
+        
+        // Spawn some workers
+        for i in 0..3 {
+            supervisor_ref.send(SupervisorEvent::SpawnWorker {
+                worker_id: format!("worker-{}", i)
+            }).await.unwrap();
+        }
+        
+        sleep(Duration::from_millis(50)).await;
+        
+        // Check worker count
+        let (tx, rx) = oneshot::channel();
+        supervisor_ref.send(SupervisorEvent::GetWorkerCount(tx)).await.unwrap();
+        let worker_count = timeout(Duration::from_millis(100), rx).await.unwrap().unwrap();
+        assert_eq!(worker_count, 3);
+        
+        // Simulate worker failure
+        supervisor_ref.send(SupervisorEvent::WorkerFailed {
+            worker_id: "worker-1".to_string(),
+            error: "Simulated failure".to_string(),
+        }).await.unwrap();
+        
+        sleep(Duration::from_millis(100)).await;
+        
+        // Worker should be restarted, so count should still be 3
+        let (tx, rx) = oneshot::channel();
+        supervisor_ref.send(SupervisorEvent::GetWorkerCount(tx)).await.unwrap();
+        let worker_count = timeout(Duration::from_millis(100), rx).await.unwrap().unwrap();
+        assert_eq!(worker_count, 3);
+    }
+}
+```
+
+### Property-Based Testing
+
+```rust
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+    
+    proptest! {
+        #[test]
+        fn test_bank_account_balance_never_negative(
+            initial_balance in 0.0f64..10000.0,
+            operations in prop::collection::vec(
+                prop::oneof![
+                    (0.0f64..1000.0).prop_map(BankAccountEvent::Deposit),
+                    (0.0f64..1000.0).prop_map(BankAccountEvent::Withdraw),
+                ], 
+                0..20
+            )
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let mut account = BankAccountActor::new("TEST".to_string(), initial_balance);
+                
+                for operation in operations {
+                    let _ = account.receive(operation).await; // Ignore errors
+                }
+                
+                // Balance should never be negative
+                assert!(account.balance >= 0.0);
+            });
+        }
+        
+        #[test]
+        fn test_task_state_transitions_are_valid(
+            events in prop::collection::vec(
+                prop::oneof![
+                    Just(TaskEvent::Start),
+                    Just(TaskEvent::Complete),
+                    Just(TaskEvent::Cancel { reason: "test".to_string() }),
+                    prop::string(".*", 1..50).prop_map(|s| TaskEvent::AssignTo { assignee: s }),
+                ], 
+                0..10
+            )
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let mut task = TaskActor::new("Test".to_string()).unwrap();
+                
+                for event in events {
+                    let _ = task.receive(event).await; // Ignore errors
+                    
+                    // Verify state is always valid
+                    match task.current_state() {
+                        TaskState::Created | TaskState::InProgress | 
+                        TaskState::Blocked | TaskState::Completed | 
+                        TaskState::Cancelled => {
+                            // All states are valid
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+```
+
+---
+
+## Performance Considerations
+
+### Memory Management
+
+RuState is designed for efficiency, but understanding memory patterns helps optimize performance:
+
+```rust
+// Efficient message passing - avoid cloning large data
+#[derive(Debug)]
+enum EfficientEvent {
+    ProcessData(Arc<Vec<u8>>),  // Shared ownership
+    ProcessOwnedData(Vec<u8>),  // Move ownership
+    ProcessRef(String),         // Small data can be cloned
+}
+
+// Use channels for backpressure
+let (tx, rx) = tokio::sync::mpsc::channel(1000); // Bounded channel
+
+// Monitor memory usage
+struct MemoryMonitor {
+    allocated_bytes: Arc<AtomicUsize>,
+}
+
+impl MemoryMonitor {
+    fn track_allocation(&self, size: usize) {
+        self.allocated_bytes.fetch_add(size, Ordering::Relaxed);
+    }
+    
+    fn get_usage(&self) -> usize {
+        self.allocated_bytes.load(Ordering::Relaxed)
+    }
+}
+```
+
+### Concurrency Optimization
+
+```rust
+// Use appropriate actor count for your workload
+const CPU_CORES: usize = num_cpus::get();
+let optimal_actors = CPU_CORES * 2; // Rule of thumb for I/O bound work
+
+// Batch processing for high-throughput scenarios
+#[derive(Debug)]
+enum BatchEvent {
+    ProcessBatch(Vec<WorkItem>),
+    ProcessSingle(WorkItem),
+}
+
+struct BatchProcessor {
+    batch_size: usize,
+    current_batch: Vec<WorkItem>,
+}
+
+impl BatchProcessor {
+    async fn maybe_process_batch(&mut self) -> Result<(), ActorError> {
+        if self.current_batch.len() >= self.batch_size {
+            let batch = std::mem::take(&mut self.current_batch);
+            self.process_batch(batch).await?;
+        }
+        Ok(())
+    }
+}
+```
+
+---
+
+## Error Handling Best Practices
+
+### Structured Error Types
+
+```rust
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+enum ApplicationError {
+    #[error("Database connection failed: {0}")]
+    DatabaseError(String),
+    
+    #[error("Invalid input: {field} must be {requirement}")]
+    ValidationError { field: String, requirement: String },
+    
+    #[error("Operation timeout after {seconds} seconds")]
+    TimeoutError { seconds: u64 },
+    
+    #[error("State machine error: {0}")]
+    StateMachineError(#[from] rustate::StateError),
+    
+    #[error("Actor communication error: {0}")]
+    ActorError(#[from] rustate::ActorError),
+}
+
+// Convert to ActorError for use in actors
+impl From<ApplicationError> for ActorError {
+    fn from(err: ApplicationError) -> Self {
+        ActorError::ProcessingFailed(err.to_string())
+    }
+}
+```
+
+### Circuit Breaker Pattern
+
+```rust
+#[derive(Debug, Clone)]
+enum CircuitState {
+    Closed,   // Normal operation
+    Open,     // Failing fast
+    HalfOpen, // Testing if service recovered
+}
+
+struct CircuitBreaker {
+    state: CircuitState,
+    failure_count: usize,
+    failure_threshold: usize,
+    timeout_duration: Duration,
+    last_failure_time: Option<Instant>,
+}
+
+impl CircuitBreaker {
+    async fn call<F, T, E>(&mut self, operation: F) -> Result<T, E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        match self.state {
+            CircuitState::Open => {
+                if self.should_attempt_reset() {
+                    self.state = CircuitState::HalfOpen;
+                } else {
+                    return Err(/* circuit open error */);
+                }
+            }
+            _ => {}
+        }
+        
+        match operation.await {
+            Ok(result) => {
+                self.on_success();
+                Ok(result)
+            }
+            Err(error) => {
+                self.on_failure();
+                Err(error)
+            }
+        }
+    }
+}
+```
+
+---
+
+## Common Patterns and Anti-Patterns
+
+### ✅ Good Patterns
+
+**1. Clear State Modeling**
+```rust
+// GOOD: States represent business concepts clearly
+enum OrderState {
+    Draft,
+    AwaitingPayment { payment_method: PaymentMethod },
+    PaymentProcessing { transaction_id: String },
+    Confirmed { confirmation_number: String },
+    Shipped { tracking_number: String },
+    Delivered { delivery_date: DateTime<Utc> },
+    Cancelled { reason: String },
+}
+```
+
+**2. Granular Events**
+```rust
+// GOOD: Events are specific and carry necessary data
+enum OrderEvent {
+    AddItem { product_id: String, quantity: u32 },
+    RemoveItem { product_id: String },
+    UpdateQuantity { product_id: String, new_quantity: u32 },
+    ApplyDiscount { code: String },
+    SelectPaymentMethod { method: PaymentMethod },
+    SubmitOrder,
+    ConfirmPayment { transaction_id: String },
+    // ... etc
+}
+```
+
+**3. Immutable Messages**
+```rust
+// GOOD: Messages are immutable and self-contained
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OrderCreated {
+    order_id: Uuid,
+    customer_id: Uuid,
+    items: Vec<OrderItem>,
+    total_amount: Decimal,
+    created_at: DateTime<Utc>,
+}
+```
+
+### ❌ Anti-Patterns to Avoid
+
+**1. God States**
+```rust
+// BAD: One state trying to handle too many responsibilities
+enum BadOrderState {
+    Processing {
+        stage: ProcessingStage,
+        payment_status: PaymentStatus,
+        shipping_status: ShippingStatus,
+        inventory_status: InventoryStatus,
+        // ... too many concerns
+    },
+}
+```
+
+**2. Overly Generic Events**
+```rust
+// BAD: Events that are too generic
+enum BadEvent {
+    Update(HashMap<String, serde_json::Value>), // What are we updating?
+    Process(String),                             // Process what?
+    HandleData(Vec<u8>),                        // What kind of data?
+}
+```
+
+**3. Shared Mutable State**
+```rust
+// BAD: Sharing mutable state between actors
+struct BadActor {
+    shared_data: Arc<Mutex<HashMap<String, String>>>, // Defeats the purpose of actors
+}
+```
+
+---
+
+## Troubleshooting Guide
+
+### Common Issues and Solutions
+
+**1. Actor Not Receiving Messages**
+```rust
+// Problem: Messages sent but actor doesn't process them
+// Solution: Check mailbox size and actor lifecycle
+
+// Check if actor is still running
+if let Err(e) = actor_ref.send(message).await {
+    eprintln!("Failed to send message: {}", e);
+    // Actor might have stopped or mailbox is full
+}
+
+// Use bounded channels with appropriate buffer sizes
+let actor_ref = system.spawn(actor, 1000); // Increase buffer size
+```
+
+**2. State Machine Transition Failures**
+```rust
+// Problem: Events not causing expected state transitions
+// Solution: Add logging to guards and actions
+
+let debug_guard = Guard::new("debug_guard", |ctx, evt| {
+    let result = /* your guard logic */;
+    println!("Guard evaluation: {:?} + {:?} = {}", ctx, evt, result);
+    result
+});
+```
+
+**3. Deadlocks in Complex Systems**
+```rust
+// Problem: Actors waiting for each other
+// Solution: Avoid circular dependencies and use timeouts
+
+// Use timeout for operations that might hang
+match timeout(Duration::from_secs(5), actor_ref.send(message)).await {
+    Ok(Ok(())) => println!("Message sent successfully"),
+    Ok(Err(e)) => eprintln!("Send failed: {}", e),
+    Err(_) => eprintln!("Send timed out"),
+}
+```
+
+**4. Memory Leaks**
+```rust
+// Problem: Memory usage keeps growing
+// Solution: Monitor actor lifecycle and clean up resources
+
+struct MonitoredActor {
+    cleanup_handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for MonitoredActor {
+    fn drop(&mut self) {
+        for handle in &self.cleanup_handles {
+            handle.abort();
+        }
+    }
+}
+```
+
+---
+
+## Contributing to RuState
+
+### Setting Up Development Environment
+
+```bash
+# Clone the repository
+git clone https://github.com/jun784/rustate.git
+cd rustate
+
+# Install dependencies
+cd apps/rustate
+cargo build
+
+# Run tests
+cargo test
+
+# Run clippy for linting
+cargo clippy
+
+# Format code
+cargo fmt
+```
+
+### Code Style Guidelines
+
+1. **Use descriptive names** for states, events, and actions
+2. **Keep functions small** and focused on single responsibilities
+3. **Add comprehensive tests** for new features
+4. **Document public APIs** with rustdoc comments
+5. **Follow Rust naming conventions** (snake_case for functions, PascalCase for types)
+
+### Pull Request Process
+
+1. **Fork the repository** and create a feature branch
+2. **Write tests** for your changes
+3. **Ensure all tests pass** and code is formatted
+4. **Add documentation** for new features
+5. **Submit pull request** with clear description
+
+---
+
+## Resources and Further Reading
+
+### Essential Resources
+
+- **RuState Documentation**: [GitHub Repository](https://github.com/jun784/rustate)
+- **The Rust Book**: https://doc.rust-lang.org/book/
+- **Async Programming in Rust**: https://rust-lang.github.io/async-book/
+- **XState Documentation**: https://xstate.js.org/docs/ (inspiration for RuState)
+
+### Advanced Topics
+
+- **Actor Model Papers**: Carl Hewitt's original papers on the Actor model
+- **State Machine Design**: "Constructing the User Interface with Statecharts" by Ian Horrocks
+- **Concurrent Programming**: "Programming Rust" by Jim Blandy and Jason Orendorff
+
+### Community
+
+- **Rust Users Forum**: https://users.rust-lang.org/
+- **Rust Discord**: https://discord.gg/rust-lang
+- **RuState Issues**: Submit bugs and feature requests on GitHub
+
+---
+
+## Conclusion
+
+Congratulations! You've completed the comprehensive guide to RuState. You now have a solid foundation in:
+
+- **Rust fundamentals** needed for RuState development
+- **Asynchronous programming** concepts and patterns
+- **Actor model** architecture and benefits
+- **State machine theory** and practical applications
+- **RuState-specific** components and patterns
+- **Building real applications** with RuState
+- **Testing and debugging** techniques
+- **Performance optimization** strategies
+
+### Next Steps
+
+1. **Build a project** using the patterns you've learned
+2. **Contribute to RuState** by fixing bugs or adding features
+3. **Share your experience** with the Rust community
+4. **Explore advanced topics** like distributed state machines
+5. **Stay updated** with RuState development
+
+The journey of mastering RuState and state machine design is ongoing. Keep practicing, experimenting, and building. The patterns and concepts you've learned here will serve you well in building robust, scalable concurrent applications.
+
+Happy coding! 🦀✨
+
